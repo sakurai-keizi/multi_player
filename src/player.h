@@ -83,7 +83,8 @@ public:
     double displayAspect() const { return aspect_; }
 
     /// 今表示すべき映像フレームを取り出す（メインスレッド用）。
-    /// 返り値は YUV420P の AVFrame で、呼び出し側が av_frame_free する。無ければ nullptr。
+    /// 返り値は YUV420P か NV12（ハードウェアデコード時）の AVFrame で、
+    /// 呼び出し側が av_frame_free する。無ければ nullptr。
     AVFrame* fetchVideoFrame();
     /// 末尾到達の判定など、毎フレーム呼ぶ状態更新（メインスレッド用）。
     void update();
@@ -105,7 +106,10 @@ private:
 
     Player() = default;
     bool init(const std::string& path, std::string& err, bool enableAudio);
-    bool openCodec(int index, AVCodecContext** out, std::string& err);
+    bool openCodec(int index, AVCodecContext** out, std::string& err, bool allowHw = true);
+    bool reopenVideoForCpu();
+    void setupHwDecode(AVCodecContext* ctx, const AVCodec* codec);
+    static AVPixelFormat selectFormat(AVCodecContext* ctx, const AVPixelFormat* fmts);
     void run();
     void decodePacket(AVCodecContext* ctx, const AVPacket* pkt, AVFrame* frame, int serial,
                       double skipUntil);
@@ -127,6 +131,12 @@ private:
     int swsH_ = 0;
     AVPixelFormat swsFmt_ = AV_PIX_FMT_NONE;
     bool swsFullRange_ = false;
+    // ハードウェアデコードで使うピクセル形式（使わないなら AV_PIX_FMT_NONE）
+    AVPixelFormat hwPixFmt_ = AV_PIX_FMT_NONE;
+    // GPU が対応しない形式だと分かり、CPU デコードに切り替わった（デコードスレッド専用）
+    bool swFallback_ = false;
+    bool swReopened_ = false;
+    int framesSinceSeek_ = 0;
     double startTime_ = 0.0;
     double duration_ = 0.0;
     double aspect_ = 16.0 / 9.0;
@@ -146,6 +156,8 @@ private:
     // シークのたびに増やし、シーク前にデコードされた古いデータを識別して捨てる
     int serial_ = 0;
     bool forceShow_ = true;
+    // 再生開始・シーク直後に、最初の映像が出るまで音声を待たせる期限
+    std::chrono::steady_clock::time_point waitVideoUntil_;
     bool eof_ = false;
     bool quit_ = false;
 

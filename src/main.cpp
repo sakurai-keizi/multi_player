@@ -57,8 +57,9 @@ struct CellLayout {
 enum class DragKind { None, Seek, Volume };
 
 // lastClickTarget_ に入れる、セル以外の領域を表す目印
-const char kToolbarArea = 0;
-const char kEmptyArea = 0;
+// 値を変えておき、定数を統合する最適化でも同じアドレスにまとめられないようにする
+const char kToolbarArea = 'T';
+const char kEmptyArea = 'E';
 
 bool contains(const SDL_FRect& r, float x, float y) {
     return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;

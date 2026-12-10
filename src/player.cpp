@@ -104,8 +104,11 @@ bool Player::init(const std::string& path, std::string& err, bool enableAudio) {
         if (openCodec(v, &vctx_, vErr)) vidx_ = v;
     }
     // 音声出力がないと音声キューが消費されずデコードが止まるため、音声ストリーム自体を開かない
-    int a = enableAudio ? av_find_best_stream(fmt_, AVMEDIA_TYPE_AUDIO, -1, vidx_, nullptr, 0)
-                        : -1;
+    int a = av_find_best_stream(fmt_, AVMEDIA_TYPE_AUDIO, -1, vidx_, nullptr, 0);
+    if (a >= 0 && !enableAudio) {
+        aErr = "音声デバイスを開けないため、音声は再生できません";
+        a = -1;
+    }
     if (a >= 0 && openCodec(a, &actx_, aErr)) {
         AVChannelLayout outLayout = AV_CHANNEL_LAYOUT_STEREO;
         AVChannelLayout inLayout;
@@ -298,9 +301,14 @@ void Player::pushVideo(AVFrame* frame, int serial, double skipUntil) {
 }
 
 bool Player::ensureSws(int w, int h, AVPixelFormat srcFmt, bool fullRange) {
-    if (sws_ && swsW_ == w && swsH_ == h && swsFmt_ == srcFmt && swsFullRange_ == fullRange) {
-        return true;
+    // 初期化に失敗した条件でも記録しておき、同じ条件では再試行もログも繰り返さない
+    if (swsW_ == w && swsH_ == h && swsFmt_ == srcFmt && swsFullRange_ == fullRange) {
+        return sws_ != nullptr;
     }
+    swsW_ = w;
+    swsH_ = h;
+    swsFmt_ = srcFmt;
+    swsFullRange_ = fullRange;
     sws_freeContext(sws_);
     // 入出力が同じ形式・サイズだと swscale は単純コピーの経路を選び、後から
     // sws_setColorspaceDetails でレンジを変えても反映されない。初期化前にレンジを渡す
@@ -322,10 +330,6 @@ bool Player::ensureSws(int w, int h, AVPixelFormat srcFmt, bool fullRange) {
         sws_ = nullptr;
         return false;
     }
-    swsW_ = w;
-    swsH_ = h;
-    swsFmt_ = srcFmt;
-    swsFullRange_ = fullRange;
     return true;
 }
 
@@ -403,8 +407,9 @@ AVFrame* Player::fetchVideoFrame() {
             // シーク直後は一時停止中でも移動先の絵を出したいので、時計を待たずに表示する
             if (!vq_.empty()) {
                 // 映像のみのファイルでは、開いてから最初の絵が出るまでの時間で時計が先に進み、
-                // 冒頭のフレームが捨てられてしまう。表示した絵の位置に時計を合わせ直す
-                clock_.set(vq_.front().pts);
+                // 冒頭のフレームが捨てられてしまう。表示した絵の位置に時計を合わせ直す。
+                // 音声があれば音声出力側が時計を合わせるので、ここでは触らない
+                if (aidx_ < 0) clock_.set(vq_.front().pts);
                 result = vq_.front().frame;
                 vq_.pop_front();
                 forceShow_ = false;

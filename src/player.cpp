@@ -61,10 +61,9 @@ AVBufferRef* sharedHwDevice(AVHWDeviceType type) {
     auto it = devices.find(type);
     if (it != devices.end()) return it->second;
     AVBufferRef* dev = nullptr;
+    // 候補を順に試すので、ここでの失敗は表示しない（Intel/AMD 機で毎回 cuda の失敗が出て紛らわしいため）
     int r = av_hwdevice_ctx_create(&dev, type, nullptr, nullptr, 0);
     if (r < 0) {
-        std::fprintf(stderr, "ハードウェアデコード（%s）を使えません: %s\n",
-                     av_hwdevice_get_type_name(type), avErr(r).c_str());
         dev = nullptr;
     } else {
         std::fprintf(stderr, "ハードウェアデコード（%s）を使います\n",
@@ -100,7 +99,7 @@ Player::~Player() {
     avformat_close_input(&fmt_);
 }
 
-bool Player::openCodec(int index, AVCodecContext** out, std::string& err) {
+bool Player::openCodec(int index, AVCodecContext** out, std::string& err, bool allowHw) {
     AVStream* st = fmt_->streams[index];
     const AVCodec* codec = avcodec_find_decoder(st->codecpar->codec_id);
     if (!codec) {
@@ -116,7 +115,7 @@ bool Player::openCodec(int index, AVCodecContext** out, std::string& err) {
     if (r >= 0) {
         ctx->thread_count = 0;
         ctx->pkt_timebase = st->time_base;
-        if (codec->type == AVMEDIA_TYPE_VIDEO) setupHwDecode(ctx, codec);
+        if (allowHw && codec->type == AVMEDIA_TYPE_VIDEO) setupHwDecode(ctx, codec);
         r = avcodec_open2(ctx, codec, nullptr);
     }
     if (r < 0) {
@@ -130,6 +129,7 @@ bool Player::openCodec(int index, AVCodecContext** out, std::string& err) {
 
 void Player::setupHwDecode(AVCodecContext* ctx, const AVCodec* codec) {
     if (hwDecodeDisabled()) return;
+    bool codecSupportsHw = false;
     for (AVHWDeviceType type : kHwTypes) {
         for (int i = 0;; ++i) {
             const AVCodecHWConfig* cfg = avcodec_get_hw_config(codec, i);
@@ -137,6 +137,7 @@ void Player::setupHwDecode(AVCodecContext* ctx, const AVCodec* codec) {
             if (cfg->device_type != type || !(cfg->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX)) {
                 continue;
             }
+            codecSupportsHw = true;
             AVBufferRef* dev = sharedHwDevice(type);
             if (!dev) break;
             ctx->hw_device_ctx = av_buffer_ref(dev);
@@ -150,6 +151,15 @@ void Player::setupHwDecode(AVCodecContext* ctx, const AVCodec* codec) {
             return;
         }
     }
+    if (!codecSupportsHw) {
+        std::fprintf(stderr, "この動画の形式（%s）は GPU デコードに対応していないため、CPU でデコードします\n",
+                     codec->name);
+        return;
+    }
+    static std::once_flag noDeviceLogged;
+    std::call_once(noDeviceLogged, [] {
+        std::fprintf(stderr, "GPU デコードを使えないため、CPU でデコードします\n");
+    });
 }
 
 AVPixelFormat Player::selectFormat(AVCodecContext* ctx, const AVPixelFormat* fmts) {
@@ -158,13 +168,29 @@ AVPixelFormat Player::selectFormat(AVCodecContext* ctx, const AVPixelFormat* fmt
         if (*p == self->hwPixFmt_) return *p;
     }
     // GPU が対応しないプロファイル（4:4:4 など）は CPU デコードに切り替える。
-    // FFmpeg は GPU 側の初期化に失敗した場合も、その形式を除いてここを呼び直す
-    std::fprintf(stderr, "この動画は GPU でデコードできないため、CPU でデコードします\n");
+    // FFmpeg は GPU 側の初期化に失敗した場合も、その形式を除いてここを呼び直すので、表示は 1 回に限る
+    if (!self->swFallback_) {
+        std::fprintf(stderr, "この動画は GPU でデコードできないため、CPU でデコードします\n");
+        self->swFallback_ = true;
+    }
     for (const AVPixelFormat* p = fmts; *p != AV_PIX_FMT_NONE; ++p) {
         const AVPixFmtDescriptor* d = av_pix_fmt_desc_get(*p);
         if (d && !(d->flags & AV_PIX_FMT_FLAG_HWACCEL)) return *p;
     }
     return AV_PIX_FMT_NONE;
+}
+
+bool Player::reopenVideoForCpu() {
+    AVCodecContext* ctx = nullptr;
+    std::string err;
+    if (!openCodec(vidx_, &ctx, err, false)) {
+        std::fprintf(stderr, "CPU 用にデコーダを開き直せません（1 スレッドで続けます）: %s\n",
+                     err.c_str());
+        return false;
+    }
+    avcodec_free_context(&vctx_);
+    vctx_ = ctx;
+    return true;
 }
 
 bool Player::init(const std::string& path, std::string& err, bool enableAudio) {
@@ -250,6 +276,7 @@ void Player::run() {
     AVFrame* frame = av_frame_alloc();
     int serial = 0;
     double skipUntil = -1e18;
+    double lastTarget = 0.0;
     bool eof = false;
 
     while (true) {
@@ -263,6 +290,7 @@ void Player::run() {
                 doSeek = true;
                 target = seekTarget_;
                 serial = serial_;
+                lastTarget = target;
                 seekReq_ = false;
                 eof_ = false;
                 clearQueuesLocked();
@@ -287,6 +315,7 @@ void Player::run() {
             skipUntil = target;
             nextAudioPts_ = target;
             lastVideoPts_ = target;
+            framesSinceSeek_ = 0;
             eof = false;
             continue;
         }
@@ -309,6 +338,21 @@ void Player::run() {
             decodePacket(actx_, pkt, frame, serial, skipUntil);
         }
         av_packet_unref(pkt);
+
+        // GPU 用に開いたデコーダは 1 スレッドなので、CPU に切り替わったらスレッド数を自動にして
+        // 開き直し、再生開始（またはシーク）位置からやり直す。切り替えは最初の映像より前に
+        // 起き、音声も最初の映像が出るまで鳴らさないので、やり直しても再生は乱れない。
+        // 映像を出した後に切り替わった場合は、参照フレームが失われて乱れるので開き直さない
+        if (swFallback_ && !swReopened_) {
+            swReopened_ = true;
+            if (framesSinceSeek_ == 0 && reopenVideoForCpu()) {
+                std::lock_guard<std::mutex> lk(m_);
+                if (!seekReq_) {
+                    seekReq_ = true;
+                    seekTarget_ = lastTarget;
+                }
+            }
+        }
     }
 
     av_frame_free(&frame);
@@ -398,6 +442,7 @@ void Player::pushVideo(AVFrame* frame, int serial, double skipUntil) {
     }
     if (!out) return;
 
+    ++framesSinceSeek_;
     std::lock_guard<std::mutex> lk(m_);
     vq_.push_back({out, pts, serial});
 }
@@ -551,7 +596,10 @@ void Player::mixAudio(float* out, int frames) {
         std::lock_guard<std::mutex> lk(m_);
         // GPU デコードは最初の 1 枚が出るまでに時間がかかる。その間に音声を進めると
         // 時計が先行し、冒頭の映像が遅れ扱いで捨てられるので、最初の絵が出るまで待つ
+        // 映像が先に終わる動画で映像のない区間にいる場合は、音声だけがすぐ満杯まで溜まるので、
+        // そこで待つのをやめる（通常の動画では最初の映像より先に満杯になることはない）
         if (vidx_ >= 0 && forceShow_ && !eof_ &&
+            aqFrames_ < int64_t(kMaxAudioSec * kAudioRate) &&
             std::chrono::steady_clock::now() < waitVideoUntil_) {
             return;
         }

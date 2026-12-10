@@ -106,7 +106,8 @@ private:
 
     Player() = default;
     bool init(const std::string& path, std::string& err, bool enableAudio);
-    bool openCodec(int index, AVCodecContext** out, std::string& err);
+    bool openCodec(int index, AVCodecContext** out, std::string& err, bool allowHw = true);
+    bool reopenVideoForCpu();
     void setupHwDecode(AVCodecContext* ctx, const AVCodec* codec);
     static AVPixelFormat selectFormat(AVCodecContext* ctx, const AVPixelFormat* fmts);
     void run();
@@ -132,6 +133,10 @@ private:
     bool swsFullRange_ = false;
     // ハードウェアデコードで使うピクセル形式（使わないなら AV_PIX_FMT_NONE）
     AVPixelFormat hwPixFmt_ = AV_PIX_FMT_NONE;
+    // GPU が対応しない形式だと分かり、CPU デコードに切り替わった（デコードスレッド専用）
+    bool swFallback_ = false;
+    bool swReopened_ = false;
+    int framesSinceSeek_ = 0;
     double startTime_ = 0.0;
     double duration_ = 0.0;
     double aspect_ = 16.0 / 9.0;

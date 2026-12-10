@@ -56,6 +56,10 @@ struct CellLayout {
 
 enum class DragKind { None, Seek, Volume };
 
+// lastClickTarget_ に入れる、セル以外の領域を表す目印
+const char kToolbarArea = 0;
+const char kEmptyArea = 0;
+
 bool contains(const SDL_FRect& r, float x, float y) {
     return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
 }
@@ -141,6 +145,8 @@ private:
     Cell* dragCell_ = nullptr;
     double dragPos_ = 0.0;
     Uint32 lastDragSeek_ = 0;
+    // 直前の左クリックが何の上だったか。ダブルクリック判定に使う（セルなら Cell*）
+    const void* lastClickTarget_ = nullptr;
     bool running_ = true;
     // オーディオスレッドからも読むため atomic
     std::atomic<bool> muteAll_{false};
@@ -212,7 +218,7 @@ void App::audioCallback(void* userdata, Uint8* stream, int len) {
 
 void App::openFile(const std::string& path) {
     std::string err;
-    auto player = Player::open(path, err);
+    auto player = Player::open(path, err, audio_ != 0);
     if (!player) {
         std::fprintf(stderr, "%s: %s\n", path.c_str(), err.c_str());
         std::string msg = path + "\n\n" + err;
@@ -237,6 +243,7 @@ void App::closeCell(size_t index) {
         drag_ = DragKind::None;
         dragCell_ = nullptr;
     }
+    lastClickTarget_ = nullptr;
     // デコードスレッドの join はロック外で行う（removed のスコープ終了時）
 }
 
@@ -330,11 +337,23 @@ double App::volumeFraction(const CellLayout& l, float x) const {
 void App::onMouseDown(const SDL_MouseButtonEvent& b) {
     if (b.button != SDL_BUTTON_LEFT) return;
     float x = float(b.x), y = float(b.y);
-    if (y < toolbarHeight()) {
+    int idx = y < toolbarHeight() ? -1 : cellAt(x, y);
+    const void* target = y < toolbarHeight() ? static_cast<const void*>(&kToolbarArea)
+                         : idx < 0            ? static_cast<const void*>(&kEmptyArea)
+                                              : static_cast<const void*>(cells_[size_t(idx)].get());
+    // 連続クリックの 2 回目以降は、1 回目と同じ対象の上でなければ無視する。
+    // ×で閉じるとレイアウトが詰まり、2 回目が別の動画（の×）に当たってしまうため
+    const void* prevTarget = lastClickTarget_;
+    lastClickTarget_ = target;
+    if (b.clicks >= 2 && prevTarget != target) {
+        lastClickTarget_ = nullptr;
+        return;
+    }
+
+    if (target == &kToolbarArea) {
         if (contains(muteButtonRect(), x, y)) muteAll_ = !muteAll_;
         return;
     }
-    int idx = cellAt(x, y);
     if (idx < 0) {
         if (b.clicks >= 2) toggleFullscreen();
         return;
@@ -452,7 +471,8 @@ void App::uploadFrames() {
         c->player->update();
         AVFrame* f = c->player->fetchVideoFrame();
         if (!f) continue;
-        if (!c->tex || c->texW != f->width || c->texH != f->height) {
+        // 作成に失敗したサイズでは再試行しない（毎フレーム同じエラーを出さないため）
+        if (c->texW != f->width || c->texH != f->height) {
             if (c->tex) SDL_DestroyTexture(c->tex);
             c->tex = SDL_CreateTexture(ren_, SDL_PIXELFORMAT_IYUV, SDL_TEXTUREACCESS_STREAMING,
                                        f->width, f->height);

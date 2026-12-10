@@ -3,11 +3,16 @@
 #include <algorithm>
 #include <cstdio>
 
+extern "C" {
+#include <libavutil/opt.h>
+}
+
 namespace {
 
 // 1080p で 1 本あたり約 18MB。9 本同時再生でもメモリを圧迫しない程度に抑える
 constexpr size_t kMaxVideoFrames = 6;
 constexpr double kMaxAudioSec = 1.0;
+constexpr int kMaxDecodeErrorLogs = 10;
 
 std::string avErr(int e) {
     char buf[AV_ERROR_MAX_STRING_SIZE] = {};
@@ -15,11 +20,25 @@ std::string avErr(int e) {
     return buf;
 }
 
+// YUVJ 系をそのまま swscale に渡すと非推奨の警告が毎回出るので、
+// 同じ並びの通常フォーマットに読み替え、レンジは sws_setColorspaceDetails で指定する
+AVPixelFormat unJpegFormat(AVPixelFormat f) {
+    switch (f) {
+        case AV_PIX_FMT_YUVJ420P: return AV_PIX_FMT_YUV420P;
+        case AV_PIX_FMT_YUVJ422P: return AV_PIX_FMT_YUV422P;
+        case AV_PIX_FMT_YUVJ444P: return AV_PIX_FMT_YUV444P;
+        case AV_PIX_FMT_YUVJ440P: return AV_PIX_FMT_YUV440P;
+        case AV_PIX_FMT_YUVJ411P: return AV_PIX_FMT_YUV411P;
+        default: return f;
+    }
+}
+
 }  // namespace
 
-std::unique_ptr<Player> Player::open(const std::string& path, std::string& err) {
+std::unique_ptr<Player> Player::open(const std::string& path, std::string& err,
+                                     bool enableAudio) {
     std::unique_ptr<Player> p(new Player());
-    if (!p->init(path, err)) return nullptr;
+    if (!p->init(path, err, enableAudio)) return nullptr;
     p->thread_ = std::thread(&Player::run, p.get());
     return p;
 }
@@ -66,7 +85,7 @@ bool Player::openCodec(int index, AVCodecContext** out, std::string& err) {
     return true;
 }
 
-bool Player::init(const std::string& path, std::string& err) {
+bool Player::init(const std::string& path, std::string& err, bool enableAudio) {
     int r = avformat_open_input(&fmt_, path.c_str(), nullptr, nullptr);
     if (r < 0) {
         err = "ファイルを開けません: " + avErr(r);
@@ -84,7 +103,9 @@ bool Player::init(const std::string& path, std::string& err) {
     if (v >= 0 && !(fmt_->streams[v]->disposition & AV_DISPOSITION_ATTACHED_PIC)) {
         if (openCodec(v, &vctx_, vErr)) vidx_ = v;
     }
-    int a = av_find_best_stream(fmt_, AVMEDIA_TYPE_AUDIO, -1, vidx_, nullptr, 0);
+    // 音声出力がないと音声キューが消費されずデコードが止まるため、音声ストリーム自体を開かない
+    int a = enableAudio ? av_find_best_stream(fmt_, AVMEDIA_TYPE_AUDIO, -1, vidx_, nullptr, 0)
+                        : -1;
     if (a >= 0 && openCodec(a, &actx_, aErr)) {
         AVChannelLayout outLayout = AV_CHANNEL_LAYOUT_STEREO;
         AVChannelLayout inLayout;
@@ -172,7 +193,11 @@ void Player::run() {
             if (swr_) {
                 // 変換器内部に残ったシーク前のサンプルを捨てる
                 swr_close(swr_);
-                swr_init(swr_);
+                int sr = swr_init(swr_);
+                if (sr < 0) {
+                    std::fprintf(stderr, "音声変換の再初期化に失敗しました（以降は無音）: %s\n",
+                                 avErr(sr).c_str());
+                }
             }
             skipUntil = target;
             nextAudioPts_ = target;
@@ -208,8 +233,18 @@ void Player::run() {
 void Player::decodePacket(AVCodecContext* ctx, const AVPacket* pkt, AVFrame* frame, int serial,
                           double skipUntil) {
     int r = avcodec_send_packet(ctx, pkt);
-    // 壊れたパケット 1 つで再生全体を止めないよう、そのパケットだけ飛ばして続行する
-    if (r < 0 && r != AVERROR_EOF && r != AVERROR(EAGAIN)) return;
+    // 壊れたパケット 1 つで再生全体を止めないよう、そのパケットだけ飛ばして続行する。
+    // 壊れたファイルではパケットごとに失敗し得るので、ログは先頭の数件に限る
+    if (r < 0 && r != AVERROR_EOF && r != AVERROR(EAGAIN)) {
+        if (decodeErrors_ < kMaxDecodeErrorLogs) {
+            std::fprintf(stderr, "%sのデコードに失敗したパケットを飛ばします: %s\n",
+                         ctx == vctx_ ? "映像" : "音声", avErr(r).c_str());
+            if (++decodeErrors_ == kMaxDecodeErrorLogs) {
+                std::fprintf(stderr, "以降のデコードエラーは表示しません\n");
+            }
+        }
+        return;
+    }
     while (avcodec_receive_frame(ctx, frame) >= 0) {
         if (ctx == vctx_) {
             pushVideo(frame, serial, skipUntil);
@@ -234,8 +269,11 @@ void Player::pushVideo(AVFrame* frame, int serial, double skipUntil) {
     lastVideoPts_ = pts;
     if (pts < skipUntil - 0.001) return;
 
+    // SDL の YUV テクスチャはリミテッドレンジ前提なので、フルレンジは変換して合わせる
+    AVPixelFormat srcFmt = unJpegFormat(AVPixelFormat(frame->format));
+    bool fullRange = srcFmt != frame->format || frame->color_range == AVCOL_RANGE_JPEG;
     AVFrame* out = nullptr;
-    if (frame->format == AV_PIX_FMT_YUV420P || frame->format == AV_PIX_FMT_YUVJ420P) {
+    if (frame->format == AV_PIX_FMT_YUV420P && !fullRange) {
         out = av_frame_clone(frame);
     } else {
         out = av_frame_alloc();
@@ -247,10 +285,7 @@ void Player::pushVideo(AVFrame* frame, int serial, double skipUntil) {
             av_frame_free(&out);
             return;
         }
-        sws_ = sws_getCachedContext(sws_, frame->width, frame->height,
-                                    AVPixelFormat(frame->format), frame->width, frame->height,
-                                    AV_PIX_FMT_YUV420P, SWS_BILINEAR, nullptr, nullptr, nullptr);
-        if (!sws_) {
+        if (!ensureSws(frame->width, frame->height, srcFmt, fullRange)) {
             av_frame_free(&out);
             return;
         }
@@ -260,6 +295,38 @@ void Player::pushVideo(AVFrame* frame, int serial, double skipUntil) {
 
     std::lock_guard<std::mutex> lk(m_);
     vq_.push_back({out, pts, serial});
+}
+
+bool Player::ensureSws(int w, int h, AVPixelFormat srcFmt, bool fullRange) {
+    if (sws_ && swsW_ == w && swsH_ == h && swsFmt_ == srcFmt && swsFullRange_ == fullRange) {
+        return true;
+    }
+    sws_freeContext(sws_);
+    // 入出力が同じ形式・サイズだと swscale は単純コピーの経路を選び、後から
+    // sws_setColorspaceDetails でレンジを変えても反映されない。初期化前にレンジを渡す
+    sws_ = sws_alloc_context();
+    if (!sws_) return false;
+    av_opt_set_int(sws_, "srcw", w, 0);
+    av_opt_set_int(sws_, "srch", h, 0);
+    av_opt_set_int(sws_, "src_format", srcFmt, 0);
+    av_opt_set_int(sws_, "dstw", w, 0);
+    av_opt_set_int(sws_, "dsth", h, 0);
+    av_opt_set_int(sws_, "dst_format", AV_PIX_FMT_YUV420P, 0);
+    av_opt_set_int(sws_, "src_range", fullRange ? 1 : 0, 0);
+    av_opt_set_int(sws_, "dst_range", 0, 0);
+    av_opt_set_int(sws_, "sws_flags", SWS_BILINEAR, 0);
+    int r = sws_init_context(sws_, nullptr, nullptr);
+    if (r < 0) {
+        std::fprintf(stderr, "映像の色変換を初期化できません: %s\n", avErr(r).c_str());
+        sws_freeContext(sws_);
+        sws_ = nullptr;
+        return false;
+    }
+    swsW_ = w;
+    swsH_ = h;
+    swsFmt_ = srcFmt;
+    swsFullRange_ = fullRange;
+    return true;
 }
 
 void Player::pushAudio(AVFrame* frame, int serial, double skipUntil) {
@@ -335,6 +402,9 @@ AVFrame* Player::fetchVideoFrame() {
         if (forceShow_) {
             // シーク直後は一時停止中でも移動先の絵を出したいので、時計を待たずに表示する
             if (!vq_.empty()) {
+                // 映像のみのファイルでは、開いてから最初の絵が出るまでの時間で時計が先に進み、
+                // 冒頭のフレームが捨てられてしまう。表示した絵の位置に時計を合わせ直す
+                clock_.set(vq_.front().pts);
                 result = vq_.front().frame;
                 vq_.pop_front();
                 forceShow_ = false;

@@ -57,7 +57,9 @@ private:
 class Player {
 public:
     /// ファイルを開いてデコードを開始する。失敗時は nullptr を返し err に理由を入れる。
-    static std::unique_ptr<Player> open(const std::string& path, std::string& err);
+    /// enableAudio が false なら音声ストリームは開かず、映像だけ再生する。
+    static std::unique_ptr<Player> open(const std::string& path, std::string& err,
+                                        bool enableAudio);
     ~Player();
 
     Player(const Player&) = delete;
@@ -102,13 +104,14 @@ private:
     };
 
     Player() = default;
-    bool init(const std::string& path, std::string& err);
+    bool init(const std::string& path, std::string& err, bool enableAudio);
     bool openCodec(int index, AVCodecContext** out, std::string& err);
     void run();
     void decodePacket(AVCodecContext* ctx, const AVPacket* pkt, AVFrame* frame, int serial,
                       double skipUntil);
     void pushVideo(AVFrame* frame, int serial, double skipUntil);
     void pushAudio(AVFrame* frame, int serial, double skipUntil);
+    bool ensureSws(int w, int h, AVPixelFormat srcFmt, bool fullRange);
     bool queuesFullLocked() const;
     void clearQueuesLocked();
     void setPausedInternal(bool p);
@@ -120,12 +123,17 @@ private:
     int aidx_ = -1;
     SwrContext* swr_ = nullptr;
     SwsContext* sws_ = nullptr;
+    int swsW_ = 0;
+    int swsH_ = 0;
+    AVPixelFormat swsFmt_ = AV_PIX_FMT_NONE;
+    bool swsFullRange_ = false;
     double startTime_ = 0.0;
     double duration_ = 0.0;
     double aspect_ = 16.0 / 9.0;
     // デコードスレッド専用
     double lastVideoPts_ = 0.0;
     double nextAudioPts_ = 0.0;
+    int decodeErrors_ = 0;
 
     std::thread thread_;
     mutable std::mutex m_;

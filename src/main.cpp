@@ -33,6 +33,7 @@ struct Cell {
     SDL_Texture* tex = nullptr;
     int texW = 0;
     int texH = 0;
+    Uint32 texFmt = 0;
     Uint32 lastMove = 0;
 
     ~Cell() {
@@ -472,16 +473,23 @@ void App::uploadFrames() {
         c->player->update();
         AVFrame* f = c->player->fetchVideoFrame();
         if (!f) continue;
-        // 作成に失敗したサイズでは再試行しない（毎フレーム同じエラーを出さないため）
-        if (c->texW != f->width || c->texH != f->height) {
+        // GPU デコードの NV12 は変換せずそのまま渡し、CPU での並べ替えを省く
+        bool nv12 = f->format == AV_PIX_FMT_NV12;
+        Uint32 fmt = nv12 ? SDL_PIXELFORMAT_NV12 : SDL_PIXELFORMAT_IYUV;
+        // 作成に失敗した条件では再試行しない（毎フレーム同じエラーを出さないため）
+        if (c->texW != f->width || c->texH != f->height || c->texFmt != fmt) {
             if (c->tex) SDL_DestroyTexture(c->tex);
-            c->tex = SDL_CreateTexture(ren_, SDL_PIXELFORMAT_IYUV, SDL_TEXTUREACCESS_STREAMING,
-                                       f->width, f->height);
+            c->tex = SDL_CreateTexture(ren_, fmt, SDL_TEXTUREACCESS_STREAMING, f->width,
+                                       f->height);
             c->texW = f->width;
             c->texH = f->height;
+            c->texFmt = fmt;
             if (!c->tex) std::fprintf(stderr, "テクスチャを作成できません: %s\n", SDL_GetError());
         }
-        if (c->tex) {
+        if (c->tex && nv12) {
+            SDL_UpdateNVTexture(c->tex, nullptr, f->data[0], f->linesize[0], f->data[1],
+                                f->linesize[1]);
+        } else if (c->tex) {
             SDL_UpdateYUVTexture(c->tex, nullptr, f->data[0], f->linesize[0], f->data[1],
                                  f->linesize[1], f->data[2], f->linesize[2]);
         }

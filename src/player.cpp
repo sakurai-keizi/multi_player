@@ -2,9 +2,14 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
 
 extern "C" {
+#include <libavutil/hwcontext.h>
 #include <libavutil/opt.h>
+#include <libavutil/pixdesc.h>
 }
 
 namespace {
@@ -13,6 +18,8 @@ namespace {
 constexpr size_t kMaxVideoFrames = 6;
 constexpr double kMaxAudioSec = 1.0;
 constexpr int kMaxDecodeErrorLogs = 10;
+// 映像が壊れていて絵が出ない場合でも、音声はこの時間が過ぎたら鳴らし始める
+constexpr auto kMaxWaitForVideo = std::chrono::seconds(1);
 
 std::string avErr(int e) {
     char buf[AV_ERROR_MAX_STRING_SIZE] = {};
@@ -33,12 +40,47 @@ AVPixelFormat unJpegFormat(AVPixelFormat f) {
     }
 }
 
+// 試す順に並べたハードウェアデコードの種類。vdpau は非推奨、vulkan は転送が遅いので使わない
+constexpr AVHWDeviceType kHwTypes[] = {
+    AV_HWDEVICE_TYPE_CUDA,  AV_HWDEVICE_TYPE_VAAPI,        AV_HWDEVICE_TYPE_D3D11VA,
+    AV_HWDEVICE_TYPE_DXVA2, AV_HWDEVICE_TYPE_VIDEOTOOLBOX,
+};
+
+bool hwDecodeDisabled() {
+    const char* v = std::getenv("MULTI_PLAYER_HWDEC");
+    return v && std::strcmp(v, "0") == 0;
+}
+
+// GPU デバイスの初期化は重くビデオメモリも使うので、全プレイヤーで 1 つを共有する。
+// 失敗した種類も nullptr として覚え、開くたびに初期化を試さない。
+// 再生中はずっと使うため、プロセス終了まで解放しない
+AVBufferRef* sharedHwDevice(AVHWDeviceType type) {
+    static std::mutex m;
+    static std::map<AVHWDeviceType, AVBufferRef*> devices;
+    std::lock_guard<std::mutex> lk(m);
+    auto it = devices.find(type);
+    if (it != devices.end()) return it->second;
+    AVBufferRef* dev = nullptr;
+    int r = av_hwdevice_ctx_create(&dev, type, nullptr, nullptr, 0);
+    if (r < 0) {
+        std::fprintf(stderr, "ハードウェアデコード（%s）を使えません: %s\n",
+                     av_hwdevice_get_type_name(type), avErr(r).c_str());
+        dev = nullptr;
+    } else {
+        std::fprintf(stderr, "ハードウェアデコード（%s）を使います\n",
+                     av_hwdevice_get_type_name(type));
+    }
+    devices[type] = dev;
+    return dev;
+}
+
 }  // namespace
 
 std::unique_ptr<Player> Player::open(const std::string& path, std::string& err,
                                      bool enableAudio) {
     std::unique_ptr<Player> p(new Player());
     if (!p->init(path, err, enableAudio)) return nullptr;
+    p->waitVideoUntil_ = std::chrono::steady_clock::now() + kMaxWaitForVideo;
     p->thread_ = std::thread(&Player::run, p.get());
     return p;
 }
@@ -74,6 +116,7 @@ bool Player::openCodec(int index, AVCodecContext** out, std::string& err) {
     if (r >= 0) {
         ctx->thread_count = 0;
         ctx->pkt_timebase = st->time_base;
+        if (codec->type == AVMEDIA_TYPE_VIDEO) setupHwDecode(ctx, codec);
         r = avcodec_open2(ctx, codec, nullptr);
     }
     if (r < 0) {
@@ -83,6 +126,45 @@ bool Player::openCodec(int index, AVCodecContext** out, std::string& err) {
     }
     *out = ctx;
     return true;
+}
+
+void Player::setupHwDecode(AVCodecContext* ctx, const AVCodec* codec) {
+    if (hwDecodeDisabled()) return;
+    for (AVHWDeviceType type : kHwTypes) {
+        for (int i = 0;; ++i) {
+            const AVCodecHWConfig* cfg = avcodec_get_hw_config(codec, i);
+            if (!cfg) break;
+            if (cfg->device_type != type || !(cfg->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX)) {
+                continue;
+            }
+            AVBufferRef* dev = sharedHwDevice(type);
+            if (!dev) break;
+            ctx->hw_device_ctx = av_buffer_ref(dev);
+            if (!ctx->hw_device_ctx) return;
+            hwPixFmt_ = cfg->pix_fmt;
+            ctx->opaque = this;
+            ctx->get_format = &Player::selectFormat;
+            // GPU デコードではフレームスレッドは速さに寄与せず、スレッドごとに
+            // GPU 上の作業用画像が増えてビデオメモリを食うだけなので 1 本にする
+            ctx->thread_count = 1;
+            return;
+        }
+    }
+}
+
+AVPixelFormat Player::selectFormat(AVCodecContext* ctx, const AVPixelFormat* fmts) {
+    auto* self = static_cast<Player*>(ctx->opaque);
+    for (const AVPixelFormat* p = fmts; *p != AV_PIX_FMT_NONE; ++p) {
+        if (*p == self->hwPixFmt_) return *p;
+    }
+    // GPU が対応しないプロファイル（4:4:4 など）は CPU デコードに切り替える。
+    // FFmpeg は GPU 側の初期化に失敗した場合も、その形式を除いてここを呼び直す
+    std::fprintf(stderr, "この動画は GPU でデコードできないため、CPU でデコードします\n");
+    for (const AVPixelFormat* p = fmts; *p != AV_PIX_FMT_NONE; ++p) {
+        const AVPixFmtDescriptor* d = av_pix_fmt_desc_get(*p);
+        if (d && !(d->flags & AV_PIX_FMT_FLAG_HWACCEL)) return *p;
+    }
+    return AV_PIX_FMT_NONE;
 }
 
 bool Player::init(const std::string& path, std::string& err, bool enableAudio) {
@@ -272,27 +354,47 @@ void Player::pushVideo(AVFrame* frame, int serial, double skipUntil) {
     lastVideoPts_ = pts;
     if (pts < skipUntil - 0.001) return;
 
+    // GPU 上の画像はメインメモリに転送してから扱う（8bit なら NV12 で届く）
+    AVFrame* swFrame = nullptr;
+    if (frame->hw_frames_ctx) {
+        swFrame = av_frame_alloc();
+        if (!swFrame) return;
+        int r = av_hwframe_transfer_data(swFrame, frame, 0);
+        if (r >= 0) r = av_frame_copy_props(swFrame, frame);
+        if (r < 0) {
+            if (decodeErrors_ < kMaxDecodeErrorLogs) {
+                ++decodeErrors_;
+                std::fprintf(stderr, "GPU からの映像の転送に失敗しました: %s\n", avErr(r).c_str());
+            }
+            av_frame_free(&swFrame);
+            return;
+        }
+        frame = swFrame;
+    }
+
     // SDL の YUV テクスチャはリミテッドレンジ前提なので、フルレンジは変換して合わせる
     AVPixelFormat srcFmt = unJpegFormat(AVPixelFormat(frame->format));
     bool fullRange = srcFmt != frame->format || frame->color_range == AVCOL_RANGE_JPEG;
+    bool direct = frame->format == AV_PIX_FMT_YUV420P || frame->format == AV_PIX_FMT_NV12;
     AVFrame* out = nullptr;
-    if (frame->format == AV_PIX_FMT_YUV420P && !fullRange) {
-        out = av_frame_clone(frame);
+    if (direct && !fullRange) {
+        out = swFrame ? swFrame : av_frame_clone(frame);
+        swFrame = nullptr;
     } else {
         out = av_frame_alloc();
-        if (!out) return;
-        out->format = AV_PIX_FMT_YUV420P;
-        out->width = frame->width;
-        out->height = frame->height;
-        if (av_frame_get_buffer(out, 0) < 0) {
-            av_frame_free(&out);
-            return;
+        if (out) {
+            out->format = AV_PIX_FMT_YUV420P;
+            out->width = frame->width;
+            out->height = frame->height;
+            if (av_frame_get_buffer(out, 0) < 0 ||
+                !ensureSws(frame->width, frame->height, srcFmt, fullRange)) {
+                av_frame_free(&out);
+            } else {
+                sws_scale(sws_, frame->data, frame->linesize, 0, frame->height, out->data,
+                          out->linesize);
+            }
         }
-        if (!ensureSws(frame->width, frame->height, srcFmt, fullRange)) {
-            av_frame_free(&out);
-            return;
-        }
-        sws_scale(sws_, frame->data, frame->linesize, 0, frame->height, out->data, out->linesize);
+        av_frame_free(&swFrame);
     }
     if (!out) return;
 
@@ -379,6 +481,7 @@ void Player::seek(double sec) {
         seekTarget_ = sec;
         ++serial_;
         forceShow_ = true;
+        waitVideoUntil_ = std::chrono::steady_clock::now() + kMaxWaitForVideo;
         eof_ = false;
         ended_ = false;
     }
@@ -446,6 +549,12 @@ void Player::mixAudio(float* out, int frames) {
     bool consumed = false;
     {
         std::lock_guard<std::mutex> lk(m_);
+        // GPU デコードは最初の 1 枚が出るまでに時間がかかる。その間に音声を進めると
+        // 時計が先行し、冒頭の映像が遅れ扱いで捨てられるので、最初の絵が出るまで待つ
+        if (vidx_ >= 0 && forceShow_ && !eof_ &&
+            std::chrono::steady_clock::now() < waitVideoUntil_) {
+            return;
+        }
         bool clockSet = false;
         int need = frames;
         float* dst = out;

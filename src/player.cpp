@@ -269,6 +269,9 @@ void Player::run() {
     FramePtr frame(av_frame_alloc());
     if (!pkt || !frame) {
         std::fprintf(stderr, "メモリが足りないため、デコードを始められません\n");
+        // 終端に達した扱いにして、メイン側で停止状態にさせる
+        std::lock_guard<std::mutex> lk(m_);
+        eof_ = true;
         return;
     }
     bool eof = false;
@@ -511,14 +514,16 @@ void Player::pushAudio(AVFrame* frame) {
     uint8_t* outp = reinterpret_cast<uint8_t*>(buf.data());
     int n = swr_convert(swr_.get(), &outp, cap, const_cast<const uint8_t**>(frame->extended_data),
                         frame->nb_samples);
-    if (n <= 0) return;
-    buf.resize(size_t(n) * kAudioChannels);
-
-    double dur = n / double(kAudioRate);
-    nextAudioPts_ = pts + dur;
-    if (pts + dur < skipUntil_) return;
+    double dur = n > 0 ? n / double(kAudioRate) : 0.0;
+    if (n > 0) nextAudioPts_ = pts + dur;
 
     std::lock_guard<std::mutex> lk(m_);
+    // 変換結果が空のときやシーク直後の読み飛ばしでは、取ったバッファを使い回し用に返す
+    if (n <= 0 || pts + dur < skipUntil_) {
+        if (freeAudioBufs_.size() < kMaxFreeAudioBufs) freeAudioBufs_.push_back(std::move(buf));
+        return;
+    }
+    buf.resize(size_t(n) * kAudioChannels);
     aq_.push_back({std::move(buf), 0, pts, curSerial_});
     aqFrames_ += n;
 }

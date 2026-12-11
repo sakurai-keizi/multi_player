@@ -152,8 +152,9 @@ private:
     SDL_Renderer* ren_ = nullptr;
     SDL_AudioDeviceID audio_ = 0;
     std::vector<std::unique_ptr<Cell>> cells_;
-    // cells_ と同じ並びの配置。描画・クリック判定で何度も計算しないよう、
-    // 描画の直前と、動画の追加・削除や画面サイズの変化のときにまとめて計算する
+    // cells_ と同じ並びの配置。描画の直前に毎回まとめて計算し、クリック判定などは
+    // その結果を使う（画面に出ている配置で判定するため）。動画の追加・削除や
+    // 画面サイズの変化では、同じイベント処理中の判定のために次の描画を待たず計算し直す
     std::vector<CellLayout> layouts_;
 
     int mouseX_ = -1;
@@ -266,9 +267,9 @@ void App::closeCell(size_t index) {
 void App::toggleFullscreen() { setFullscreen(!isFullscreen()); }
 
 void App::setFullscreen(bool on) {
+    // 切り替え直後はウインドウの大きさがまだ前のままなので、ここでは配置を計算しない。
+    // サイズ変更の通知と次の描画で計算し直される
     SDL_SetWindowFullscreen(win_, on ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
-    // ツールバーの有無が変わるので、サイズ変更の通知を待たずに配置を更新する
-    updateLayouts();
 }
 
 bool App::isFullscreen() const { return (SDL_GetWindowFlags(win_) & SDL_WINDOW_FULLSCREEN) != 0; }

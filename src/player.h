@@ -22,6 +22,32 @@ extern "C" {
 constexpr int kAudioRate = 48000;
 constexpr int kAudioChannels = 2;
 
+// FFmpeg のオブジェクトを unique_ptr で持つための解放関数
+struct AVFrameDeleter {
+    void operator()(AVFrame* p) const { av_frame_free(&p); }
+};
+struct AVPacketDeleter {
+    void operator()(AVPacket* p) const { av_packet_free(&p); }
+};
+struct AVCodecContextDeleter {
+    void operator()(AVCodecContext* p) const { avcodec_free_context(&p); }
+};
+struct AVFormatContextDeleter {
+    void operator()(AVFormatContext* p) const { avformat_close_input(&p); }
+};
+struct SwrContextDeleter {
+    void operator()(SwrContext* p) const { swr_free(&p); }
+};
+struct SwsContextDeleter {
+    void operator()(SwsContext* p) const { sws_freeContext(p); }
+};
+using FramePtr = std::unique_ptr<AVFrame, AVFrameDeleter>;
+using PacketPtr = std::unique_ptr<AVPacket, AVPacketDeleter>;
+using CodecContextPtr = std::unique_ptr<AVCodecContext, AVCodecContextDeleter>;
+using FormatContextPtr = std::unique_ptr<AVFormatContext, AVFormatContextDeleter>;
+using SwrContextPtr = std::unique_ptr<SwrContext, SwrContextDeleter>;
+using SwsContextPtr = std::unique_ptr<SwsContext, SwsContextDeleter>;
+
 // 再生位置の基準時計。音声があれば音声出力側が随時 set() で補正する。
 class Clock {
 public:
@@ -83,9 +109,8 @@ public:
     double displayAspect() const { return aspect_; }
 
     /// 今表示すべき映像フレームを取り出す（メインスレッド用）。
-    /// 返り値は YUV420P か NV12（ハードウェアデコード時）の AVFrame で、
-    /// 呼び出し側が av_frame_free する。無ければ nullptr。
-    AVFrame* fetchVideoFrame();
+    /// 返り値は YUV420P か NV12（ハードウェアデコード時）の AVFrame。無ければ空。
+    FramePtr fetchVideoFrame();
     /// 末尾到達の判定など、毎フレーム呼ぶ状態更新（メインスレッド用）。
     void update();
     /// out に frames サンプル分の音声を加算合成する（オーディオスレッド用）。
@@ -93,7 +118,7 @@ public:
 
 private:
     struct VideoFrame {
-        AVFrame* frame;
+        FramePtr frame;
         double pts;
         int serial;
     };
@@ -106,50 +131,66 @@ private:
 
     Player() = default;
     bool init(const std::string& path, std::string& err, bool enableAudio);
-    bool openCodec(int index, AVCodecContext** out, std::string& err, bool allowHw = true);
-    bool reopenVideoForCpu();
+    CodecContextPtr openCodec(int index, std::string& err, bool allowHw = true);
     void setupHwDecode(AVCodecContext* ctx, const AVCodec* codec);
     static AVPixelFormat selectFormat(AVCodecContext* ctx, const AVPixelFormat* fmts);
+
+    // デコードスレッドで動く処理
     void run();
-    void decodePacket(AVCodecContext* ctx, const AVPacket* pkt, AVFrame* frame, int serial,
-                      double skipUntil);
-    void pushVideo(AVFrame* frame, int serial, double skipUntil);
-    void pushAudio(AVFrame* frame, int serial, double skipUntil);
+    void performSeek(double target);
+    void reopenAfterSwFallback();
+    bool reopenVideoForCpu();
+    void decodePacket(AVCodecContext* ctx, const AVPacket* pkt, AVFrame* frame);
+    void pushVideo(AVFrame* frame);
+    void pushAudio(AVFrame* frame);
+    double videoPts(const AVFrame* frame) const;
+    FramePtr transferFromGpu(const AVFrame* frame);
+    FramePtr toDisplayFormat(AVFrame* frame, FramePtr owned);
     bool ensureSws(int w, int h, AVPixelFormat srcFmt, bool fullRange);
+    void logDecodeError(const char* what, int err);
+
     bool queuesFullLocked() const;
     void clearQueuesLocked();
     void setPausedInternal(bool p);
 
-    AVFormatContext* fmt_ = nullptr;
-    AVCodecContext* vctx_ = nullptr;
-    AVCodecContext* actx_ = nullptr;
+    // --- 開いた後は変わらない（どのスレッドからも読むだけ） ---
+    FormatContextPtr fmt_;
     int vidx_ = -1;
     int aidx_ = -1;
-    SwrContext* swr_ = nullptr;
-    SwsContext* sws_ = nullptr;
+    double startTime_ = 0.0;
+    double duration_ = 0.0;
+    double aspect_ = 16.0 / 9.0;
+    // ハードウェアデコードで使うピクセル形式（使わないなら AV_PIX_FMT_NONE）
+    AVPixelFormat hwPixFmt_ = AV_PIX_FMT_NONE;
+
+    // --- デコードスレッド専用 ---
+    CodecContextPtr vctx_;
+    CodecContextPtr actx_;
+    SwrContextPtr swr_;
+    SwsContextPtr sws_;
     int swsW_ = 0;
     int swsH_ = 0;
     AVPixelFormat swsFmt_ = AV_PIX_FMT_NONE;
     bool swsFullRange_ = false;
-    // ハードウェアデコードで使うピクセル形式（使わないなら AV_PIX_FMT_NONE）
-    AVPixelFormat hwPixFmt_ = AV_PIX_FMT_NONE;
-    // GPU が対応しない形式だと分かり、CPU デコードに切り替わった（デコードスレッド専用）
-    bool swFallback_ = false;
-    bool swReopened_ = false;
-    int framesSinceSeek_ = 0;
-    double startTime_ = 0.0;
-    double duration_ = 0.0;
-    double aspect_ = 16.0 / 9.0;
-    // デコードスレッド専用
+    int curSerial_ = 0;
+    double skipUntil_ = -1e18;
+    double lastTarget_ = 0.0;
     double lastVideoPts_ = 0.0;
     double nextAudioPts_ = 0.0;
     int decodeErrors_ = 0;
+    int framesSinceSeek_ = 0;
+    // GPU が対応しない形式だと分かり、CPU デコードに切り替わった
+    bool swFallback_ = false;
+    bool swReopened_ = false;
 
+    // --- m_ で守る（デコード・メイン・オーディオの各スレッドで共有） ---
     std::thread thread_;
     mutable std::mutex m_;
     std::condition_variable cv_;
     std::deque<VideoFrame> vq_;
     std::deque<AudioChunk> aq_;
+    // 再生し終えた音声バッファ。オーディオスレッドでメモリを解放せず、デコード側で使い回す
+    std::vector<std::vector<float>> freeAudioBufs_;
     int64_t aqFrames_ = 0;
     bool seekReq_ = false;
     double seekTarget_ = 0.0;
@@ -161,8 +202,10 @@ private:
     bool eof_ = false;
     bool quit_ = false;
 
+    // --- メインスレッドが書き、他のスレッドも読む ---
     std::atomic<bool> paused_{false};
     std::atomic<float> volume_{1.0f};
+    // メインスレッド専用
     bool ended_ = false;
     Clock clock_;
 };

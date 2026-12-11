@@ -50,6 +50,8 @@ struct CellLayout {
     SDL_FRect seek;   // クリック判定領域（バーの高さいっぱい）
     SDL_FRect speaker;
     SDL_FRect vol;    // クリック判定領域
+    float seekKnob;   // つまみの半径
+    float volKnob;
     float textX;
     float textScale;
     bool showTime;
@@ -105,6 +107,13 @@ std::string timeLabel(double pos, double dur) {
     return formatTime(pos, h) + " / " + formatTime(dur, h);
 }
 
+// つまみの半径ぶん内側をトラックとして扱い、端までドラッグしやすくする
+double trackFraction(const SDL_FRect& area, float knob, float x) {
+    float x0 = area.x + knob, w = area.w - knob * 2;
+    if (w <= 0) return 0.0;
+    return std::clamp(double(x - x0) / w, 0.0, 1.0);
+}
+
 class App {
 public:
     ~App();
@@ -117,6 +126,7 @@ private:
     void openFile(const std::string& path);
     void closeCell(size_t index);
     void toggleFullscreen();
+    void setFullscreen(bool on);
     bool isFullscreen() const;
     float toolbarHeight() const;
     SDL_FRect muteButtonRect() const;
@@ -124,22 +134,28 @@ private:
     void onMouseDown(const SDL_MouseButtonEvent& b);
     void onMouseMotion(int x, int y);
     void updateDrag(int x);
+    void endDrag();
     int cellAt(float x, float y) const;
-    CellLayout layoutFor(size_t index) const;
+    void updateLayouts();
+    CellLayout computeLayout(size_t index, int winW, int winH) const;
     bool controlsVisible(const Cell& c, const CellLayout& l) const;
-    double seekFraction(const CellLayout& l, float x) const;
-    double volumeFraction(const CellLayout& l, float x) const;
     void uploadFrames();
     void render();
     void renderCell(Cell& c, const CellLayout& l);
     void renderDropHint();
     void renderToolbar();
     void drawSpeaker(const SDL_FRect& sp, bool muted);
+    void drawSlider(const SDL_FRect& area, float knob, float thickness, float frac,
+                    SDL_Color fill);
 
     SDL_Window* win_ = nullptr;
     SDL_Renderer* ren_ = nullptr;
     SDL_AudioDeviceID audio_ = 0;
     std::vector<std::unique_ptr<Cell>> cells_;
+    // cells_ と同じ並びの配置。描画の直前に毎回まとめて計算し、クリック判定などは
+    // その結果を使う（画面に出ている配置で判定するため）。動画の追加・削除や
+    // 画面サイズの変化では、同じイベント処理中の判定のために次の描画を待たず計算し直す
+    std::vector<CellLayout> layouts_;
 
     int mouseX_ = -1;
     int mouseY_ = -1;
@@ -233,6 +249,7 @@ void App::openFile(const std::string& path) {
     if (audio_) SDL_LockAudioDevice(audio_);
     cells_.push_back(std::move(cell));
     if (audio_) SDL_UnlockAudioDevice(audio_);
+    updateLayouts();
 }
 
 void App::closeCell(size_t index) {
@@ -241,16 +258,18 @@ void App::closeCell(size_t index) {
     removed = std::move(cells_[index]);
     cells_.erase(cells_.begin() + long(index));
     if (audio_) SDL_UnlockAudioDevice(audio_);
-    if (dragCell_ == removed.get()) {
-        drag_ = DragKind::None;
-        dragCell_ = nullptr;
-    }
+    updateLayouts();
+    if (dragCell_ == removed.get()) endDrag();
     lastClickTarget_ = nullptr;
     // デコードスレッドの join はロック外で行う（removed のスコープ終了時）
 }
 
-void App::toggleFullscreen() {
-    SDL_SetWindowFullscreen(win_, isFullscreen() ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
+void App::toggleFullscreen() { setFullscreen(!isFullscreen()); }
+
+void App::setFullscreen(bool on) {
+    // 切り替え直後はウインドウの大きさがまだ前のままなので、ここでは配置を計算しない。
+    // サイズ変更の通知と次の描画で計算し直される
+    SDL_SetWindowFullscreen(win_, on ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
 }
 
 bool App::isFullscreen() const { return (SDL_GetWindowFlags(win_) & SDL_WINDOW_FULLSCREEN) != 0; }
@@ -262,9 +281,14 @@ SDL_FRect App::muteButtonRect() const {
     return {8.0f, 4.0f, s * 1.4f, s};
 }
 
-CellLayout App::layoutFor(size_t index) const {
+void App::updateLayouts() {
     int winW = 0, winH = 0;
     SDL_GetRendererOutputSize(ren_, &winW, &winH);
+    layouts_.clear();
+    for (size_t i = 0; i < cells_.size(); ++i) layouts_.push_back(computeLayout(i, winW, winH));
+}
+
+CellLayout App::computeLayout(size_t index, int winW, int winH) const {
     float top = toolbarHeight();
     int n = int(cells_.size());
     int cols, rows;
@@ -287,6 +311,8 @@ CellLayout App::layoutFor(size_t index) const {
     float pad = bh * 0.25f;
     l.bar = {l.box.x, l.box.y + l.box.h - bh, l.box.w, bh};
     l.play = {l.bar.x + pad * 0.5f, l.bar.y, bh, bh};
+    l.seekKnob = bh * 0.2f;
+    l.volKnob = bh * 0.15f;
 
     float cs = std::clamp(l.box.h * 0.07f, 22.0f, 36.0f);
     l.close = {l.box.x + l.box.w - cs - 6.0f, l.box.y + 6.0f, cs, cs};
@@ -308,8 +334,8 @@ CellLayout App::layoutFor(size_t index) const {
 }
 
 int App::cellAt(float x, float y) const {
-    for (size_t i = 0; i < cells_.size(); ++i) {
-        if (contains(layoutFor(i).box, x, y)) return int(i);
+    for (size_t i = 0; i < layouts_.size(); ++i) {
+        if (contains(layouts_[i].box, x, y)) return int(i);
     }
     return -1;
 }
@@ -319,21 +345,6 @@ bool App::controlsVisible(const Cell& c, const CellLayout& l) const {
     if (!contains(l.box, float(mouseX_), float(mouseY_))) return false;
     if (c.player->paused() || contains(l.bar, float(mouseX_), float(mouseY_))) return true;
     return SDL_GetTicks() - c.lastMove < kHideDelayMs;
-}
-
-// つまみの半径ぶん内側をトラックとして扱い、端までドラッグしやすくする
-double App::seekFraction(const CellLayout& l, float x) const {
-    float knob = l.bar.h * 0.2f;
-    float x0 = l.seek.x + knob, w = l.seek.w - knob * 2;
-    if (w <= 0) return 0.0;
-    return std::clamp(double(x - x0) / w, 0.0, 1.0);
-}
-
-double App::volumeFraction(const CellLayout& l, float x) const {
-    float knob = l.bar.h * 0.15f;
-    float x0 = l.vol.x + knob, w = l.vol.w - knob * 2;
-    if (w <= 0) return 0.0;
-    return std::clamp(double(x - x0) / w, 0.0, 1.0);
 }
 
 void App::onMouseDown(const SDL_MouseButtonEvent& b) {
@@ -361,7 +372,8 @@ void App::onMouseDown(const SDL_MouseButtonEvent& b) {
         return;
     }
     Cell& c = *cells_[size_t(idx)];
-    CellLayout l = layoutFor(size_t(idx));
+    // closeCell で layouts_ が作り直されるので、参照ではなくコピーで持つ
+    const CellLayout l = layouts_[size_t(idx)];
     bool vis = controlsVisible(c, l);
     c.lastMove = SDL_GetTicks();
 
@@ -375,13 +387,13 @@ void App::onMouseDown(const SDL_MouseButtonEvent& b) {
         } else if (contains(l.seek, x, y) && c.player->duration() > 0) {
             drag_ = DragKind::Seek;
             dragCell_ = &c;
-            dragPos_ = seekFraction(l, x) * c.player->duration();
+            dragPos_ = trackFraction(l.seek, l.seekKnob, x) * c.player->duration();
             c.player->seek(dragPos_);
             lastDragSeek_ = SDL_GetTicks();
         } else if (contains(l.vol, x, y)) {
             drag_ = DragKind::Volume;
             dragCell_ = &c;
-            c.player->setVolume(float(volumeFraction(l, x)));
+            c.player->setVolume(float(trackFraction(l.vol, l.volKnob, x)));
         }
         return;
     }
@@ -399,13 +411,12 @@ void App::updateDrag(int x) {
     size_t idx = 0;
     while (idx < cells_.size() && cells_[idx].get() != dragCell_) ++idx;
     if (idx == cells_.size()) {
-        drag_ = DragKind::None;
-        dragCell_ = nullptr;
+        endDrag();
         return;
     }
-    CellLayout l = layoutFor(idx);
+    const CellLayout& l = layouts_[idx];
     if (drag_ == DragKind::Seek) {
-        dragPos_ = seekFraction(l, float(x)) * dragCell_->player->duration();
+        dragPos_ = trackFraction(l.seek, l.seekKnob, float(x)) * dragCell_->player->duration();
         Uint32 now = SDL_GetTicks();
         // ドラッグ中に毎イベントでシークするとデコードが追いつかないので間引く
         if (now - lastDragSeek_ >= kDragSeekIntervalMs) {
@@ -413,8 +424,13 @@ void App::updateDrag(int x) {
             lastDragSeek_ = now;
         }
     } else {
-        dragCell_->player->setVolume(float(volumeFraction(l, float(x))));
+        dragCell_->player->setVolume(float(trackFraction(l.vol, l.volKnob, float(x))));
     }
+}
+
+void App::endDrag() {
+    drag_ = DragKind::None;
+    dragCell_ = nullptr;
 }
 
 void App::onMouseMotion(int x, int y) {
@@ -444,13 +460,14 @@ void App::handleEvent(const SDL_Event& e) {
             if (e.button.button == SDL_BUTTON_LEFT && drag_ != DragKind::None) {
                 updateDrag(e.button.x);
                 if (drag_ == DragKind::Seek && dragCell_) dragCell_->player->seek(dragPos_);
-                drag_ = DragKind::None;
-                dragCell_ = nullptr;
+                endDrag();
             }
             break;
         case SDL_WINDOWEVENT:
             if (e.window.event == SDL_WINDOWEVENT_LEAVE) {
                 mouseX_ = mouseY_ = -1;
+            } else if (e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
+                updateLayouts();
             }
             break;
         case SDL_KEYDOWN: {
@@ -458,8 +475,8 @@ void App::handleEvent(const SDL_Event& e) {
             bool alt = (e.key.keysym.mod & KMOD_ALT) != 0;
             if (k == SDLK_F11 || (alt && (k == SDLK_RETURN || k == SDLK_KP_ENTER))) {
                 toggleFullscreen();
-            } else if (k == SDLK_ESCAPE && (SDL_GetWindowFlags(win_) & SDL_WINDOW_FULLSCREEN)) {
-                SDL_SetWindowFullscreen(win_, 0);
+            } else if (k == SDLK_ESCAPE && isFullscreen()) {
+                setFullscreen(false);
             }
             break;
         }
@@ -471,7 +488,7 @@ void App::handleEvent(const SDL_Event& e) {
 void App::uploadFrames() {
     for (auto& c : cells_) {
         c->player->update();
-        AVFrame* f = c->player->fetchVideoFrame();
+        FramePtr f = c->player->fetchVideoFrame();
         if (!f) continue;
         // GPU デコードの NV12 は変換せずそのまま渡し、CPU での並べ替えを省く
         bool nv12 = f->format == AV_PIX_FMT_NV12;
@@ -493,7 +510,6 @@ void App::uploadFrames() {
             SDL_UpdateYUVTexture(c->tex, nullptr, f->data[0], f->linesize[0], f->data[1],
                                  f->linesize[1], f->data[2], f->linesize[2]);
         }
-        av_frame_free(&f);
     }
 }
 
@@ -540,28 +556,11 @@ void App::renderCell(Cell& c, const CellLayout& l) {
                  kWhite);
     }
 
-    // シークバー
-    float knob = bh * 0.2f;
-    float tx = l.seek.x + knob, tw = l.seek.w - knob * 2, th = std::max(3.0f, bh * 0.1f);
-    float ty = l.bar.y + (bh - th) * 0.5f;
-    if (tw > 0) {
-        float frac = dur > 0 ? float(std::clamp(pos / dur, 0.0, 1.0)) : 0.0f;
-        fillRect(ren_, {tx, ty, tw, th}, kTrack);
-        fillRect(ren_, {tx, ty, tw * frac, th}, kAccent);
-        fillCircle(ren_, tx + tw * frac, ty + th * 0.5f, knob, kWhite);
-    }
-
+    float th = std::max(3.0f, bh * 0.1f);
+    float frac = dur > 0 ? float(std::clamp(pos / dur, 0.0, 1.0)) : 0.0f;
+    drawSlider(l.seek, l.seekKnob, th, frac, kAccent);
     drawSpeaker(l.speaker, p.volume() <= 0.0f || muteAll_);
-
-    // 音量スライダー
-    float vk = bh * 0.15f;
-    float vx = l.vol.x + vk, vw = l.vol.w - vk * 2;
-    float vy = l.bar.y + (bh - th) * 0.5f;
-    if (vw > 0) {
-        fillRect(ren_, {vx, vy, vw, th}, kTrack);
-        fillRect(ren_, {vx, vy, vw * p.volume(), th}, kWhite);
-        fillCircle(ren_, vx + vw * p.volume(), vy + th * 0.5f, vk, kWhite);
-    }
+    drawSlider(l.vol, l.volKnob, th, p.volume(), kWhite);
 
     // 閉じるボタン
     const SDL_FRect& cb = l.close;
@@ -571,6 +570,17 @@ void App::renderCell(Cell& c, const CellLayout& l) {
     float d = r * 0.42f, cw = std::max(2.0f, r * 0.16f);
     thickLine(ren_, ccx - d, ccy - d, ccx + d, ccy + d, cw, kWhite);
     thickLine(ren_, ccx + d, ccy - d, ccx - d, ccy + d, cw, kWhite);
+}
+
+// area の高さの中央に、太さ thickness のトラックと、frac の位置のつまみを描く
+void App::drawSlider(const SDL_FRect& area, float knob, float thickness, float frac,
+                     SDL_Color fill) {
+    float x = area.x + knob, w = area.w - knob * 2;
+    if (w <= 0) return;
+    float y = area.y + (area.h - thickness) * 0.5f;
+    fillRect(ren_, {x, y, w, thickness}, kTrack);
+    fillRect(ren_, {x, y, w * frac, thickness}, fill);
+    fillCircle(ren_, x + w * frac, y + thickness * 0.5f, knob, kWhite);
 }
 
 void App::drawSpeaker(const SDL_FRect& sp, bool muted) {
@@ -608,11 +618,12 @@ void App::renderToolbar() {
 void App::render() {
     SDL_SetRenderDrawColor(ren_, kBackground.r, kBackground.g, kBackground.b, kBackground.a);
     SDL_RenderClear(ren_);
+    updateLayouts();
     if (!isFullscreen()) renderToolbar();
     if (cells_.empty()) {
         renderDropHint();
     } else {
-        for (size_t i = 0; i < cells_.size(); ++i) renderCell(*cells_[i], layoutFor(i));
+        for (size_t i = 0; i < cells_.size(); ++i) renderCell(*cells_[i], layouts_[i]);
     }
     SDL_RenderPresent(ren_);
 }
